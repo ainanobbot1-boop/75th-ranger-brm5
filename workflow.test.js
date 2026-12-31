@@ -1,0 +1,41 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {DatabaseSync} from 'node:sqlite';
+import {readFileSync} from 'node:fs';
+import worker from '../src/worker.js';
+const db = new DatabaseSync(':memory:');
+db.exec('PRAGMA foreign_keys=ON;');db.exec(readFileSync(new URL('../migrations/0001_initial.sql',import.meta.url),'utf8'));
+function wrap(sql,args=[]){const statement=db.prepare(sql);return {bind:(...vals)=>wrap(sql,vals),first:async()=>statement.get(...args)||null,run:async()=>({meta:{changes:Number(statement.run(...args).changes)}}),all:async()=>({results:statement.all(...args)})};}
+const env={DB:{prepare:wrap,batch:async statements=>{db.exec('BEGIN');try{const results=[];for(const s of statements){try{results.push(await s.all());}catch{results.push(await s.run());}}db.exec('COMMIT');return results;}catch(e){db.exec('ROLLBACK');throw e;}}},OWNER_PASSWORD:'testing-secret-not-for-production'};
+const base='https://example.test';let cookie='';
+async function call(path,method='GET',payload,authenticated=false,origin=base){const headers={'Origin':origin};if(payload)headers['Content-Type']='application/json';if(authenticated)headers.Cookie=cookie;const res=await worker.fetch(new Request(base+'/api/'+path,{method,headers,body:payload?JSON.stringify(payload):undefined}),env);return {status:res.status,body:await res.json(),cookie:res.headers.get('set-cookie')};}
+const applicant=(username,branch='Medical')=>({username,branch,motivation:'I enjoy playing with a team.',experience:'BRM5 experience',consent:true});
+test('full owner and recruitment workflow',async()=>{
+ assert.equal((await call('dashboard')).status,401);
+ assert.equal((await call('applications','POST',applicant('CrossOrigin'),false,'https://evil.test')).status,403);
+ assert.equal((await call('applications','POST',{...applicant('NoConsent'),consent:false})).status,400);
+ const a=await call('applications','POST',applicant('RangerOne'));assert.equal(a.status,201);
+ assert.equal((await call('applications','POST',applicant('rangerone'))).status,409);
+ assert.equal((await call('login','POST',{password:'wrong'})).status,401);
+ const login=await call('login','POST',{password:env.OWNER_PASSWORD});assert.equal(login.status,200);cookie=login.cookie.split(';')[0];assert.match(login.cookie,/HttpOnly; Secure; SameSite=Strict/);
+ assert.equal((await call('session','GET',undefined,true)).body.authenticated,true);
+ assert.equal((await call('applications/'+a.body.id+'/decision','POST',{status:'approved',note:'Approved for role'},true)).status,200);
+ assert.equal((await call('applications/'+a.body.id+'/decision','POST',{status:'approved',note:'Again'},true)).status,409);
+ let dash=(await call('dashboard','GET',undefined,true)).body;assert.equal(dash.personnel[0].rank,21);assert.equal(dash.applications[0].status,'approved');
+ const id=dash.personnel[0].id;
+ assert.equal((await call('promotions','POST',{memberId:id,newRank:18,reason:'short'},true)).status,400);
+ assert.equal((await call('promotions','POST',{memberId:id,newRank:18,reason:'Demonstrated teamwork'},true)).status,201);
+ assert.equal((await call('promotions','POST',{memberId:id,newRank:4,reason:'Proven leadership'},true)).status,400);
+ assert.equal((await call('promotions','POST',{memberId:id,newRank:4,reason:'Proven leadership',leadership:true},true)).status,201);
+ assert.equal((await call('promotions','POST',{memberId:id,newRank:0,reason:'Selected for command'},true)).status,201);
+ const b=await call('applications','POST',applicant('RangerTwo','Infantry'));assert.equal(b.status,201);
+ assert.equal((await call('applications/'+b.body.id+'/decision','POST',{status:'approved',note:'Approved for role'},true)).status,200);
+ assert.equal((await call('promotions','POST',{memberId:b.body.id,newRank:0,reason:'Selected for command',leadership:true},true)).status,409);
+ dash=(await call('dashboard','GET',undefined,true)).body;assert.equal(dash.personnel.length,2);assert.equal(dash.promotions.length,3);assert.equal(dash.personnel.find(p=>p.id===b.body.id).rank,21);
+ const c=await call('applications','POST',applicant('RangerThree'));assert.equal(c.status,201);
+ assert.equal((await call('applications/'+c.body.id+'/decision','POST',{status:'rejected',note:'Not selected'},true)).status,200);
+ assert.equal((await call('applications','POST',applicant('RangerThree'))).status,201);
+ assert.equal((await call('personnel/'+id,'DELETE',undefined,true)).status,200);
+ dash=(await call('dashboard','GET',undefined,true)).body;assert.equal(dash.promotions.length,0);assert.equal(dash.personnel.length,1);
+ assert.equal((await call('logout','POST',{},true)).status,200);assert.equal((await call('dashboard','GET',undefined,true)).status,401);
+});
